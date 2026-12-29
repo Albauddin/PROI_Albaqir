@@ -1,4 +1,56 @@
-# PROI_Albaqir : implementation of the KF, EKF and PF for PROI Lab
+# PROI — Probabilistic Mobile Robot Localization and Sensor Fusion
+
+This project is an extended implementation of my original
+Probabilistic Robotics university laboratory project.
+
+It investigates and compares three probabilistic state
+estimation algorithms for mobile robot localization:
+
+- Kalman Filter (KF)
+- Extended Kalman Filter (EKF)
+- Particle Filter (PF)
+
+The original implementation uses simulated measurements
+and artificially introduced noise to evaluate filter behavior.
+
+The extended implementation introduces a reproducible Docker
+development environment, improved ROS 2 system orchestration,
+an interactive experiment controller, and a framework for
+repeatable localization experiments.
+
+The next development phase focuses on replacing artificial
+pose measurements with sensor-based estimation using wheel
+encoder odometry and LiDAR observations.
+
+The objective is to evaluate localization accuracy, robustness,
+computational efficiency, and uncertainty estimation under
+controlled experimental conditions.
+
+
+## Experiment controller on WSLg
+
+See the [GUI handover](docs/gui-handover.md) for session ownership, reset behavior, troubleshooting and verification.
+
+From the repository root in WSL, with Docker Desktop running, use
+
+```bash
+export HOST_UID=$(id -u) HOST_GID=$(id -g)
+docker compose -f compose.yaml -f compose.wsl.yaml build proi
+docker compose -f compose.yaml -f compose.wsl.yaml up -d proi
+docker exec proi_dev bash -c 'source /opt/ros/humble/setup.bash && cd /workspace/data && colcon build --symlink-install'
+docker exec -it proi_dev bash -c 'cd /workspace/data && ./start.launch.sh --gui'
+```
+
+Omit `--gui` for the automated four-goal run with all three filters.
+Both modes start Gazebo, initialize Nav2 localization and open RViz.
+Logs are under the printed `log/m0-startup.*` directory.
+
+- Select KF, EKF, PF or all three and press **Start Demo**. Compare estimates in RViz. Nav2 still uses AMCL. The filter launch accepts `filter:=kf`, `ekf`, `pf` or `all` (default) and includes the ground truth checker.
+- **Pause** requests cancellation and waits for Nav2 to finish the goal. **Resume** retries an interrupted waypoint. Gazebo, filters and elapsed wall time continue during pauses.
+- **Stop** ends the run. After stopping, failure or completion, use **New Experiment** to clear progress and change selections. In `--gui` mode RViz2 reopens with the saved configuration to clear old poses, particles and paths. Unsaved view changes are lost. This resets all Gazebo models with `/reset_world` without rewinding time, then reinitializes AMCL. Start Demo stays disabled until odometry and localization confirm the Burger is back at its original pose. If reset fails, check Gazebo and Nav2 and retry New Experiment.
+- **Quit** or closing the controller window ends the entire `--gui` session, including its filters, RViz2, Nav2 and Gazebo. Use **Stop** to keep the simulator open for another experiment. A standalone `ros2 run my_cool_project demo_gui` only closes the controller and its filters.
+
+Run only one controller and avoid separate filter launches or RViz navigation goals during an experiment. If Nav2 disappears during a goal, cancellation and Quit may wait indefinitely for its result. Use Ctrl+C in the startup terminal for full shutdown. Add missions as named pose lists in `run_demo.py` under `MISSIONS`.
 
 ## **Step-by-Step Instructions**
 

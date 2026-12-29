@@ -1,0 +1,19 @@
+services:
+  proi:
+    devices:
+      - /dev/dxg:/dev/dxg
+
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+      QT_X11_NO_MITSHM: "1"
+      QT_QPA_PLATFORM: xcb
+
+      # WSL GPU-accelerated OpenGL
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+      MESA_D3D12_DEFAULT_ADAPTER_NAME: NVIDIA
+      GALLIUM_DRIVER: d3d12
+
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+      - /mnt/wslg:/mnt/wslg:ro
+      - /usr/lib/wsl:/usr/lib/wsl:ro

@@ -6,7 +6,6 @@ from math import sin, cos
 import time
 
 from nav2_msgs.action import NavigateToPose
-from geometry_msgs.msg import PoseStamped
 from rclpy.action import ActionClient
 
 POSES = [
@@ -19,6 +18,24 @@ POSES = [
 def yaw_to_quaternion(yaw):
     return (0.0, 0.0, sin(yaw / 2.0), cos(yaw / 2.0))
 
+MISSIONS = {"Original four-goal demonstration": POSES}
+
+
+def make_goal(pose, stamp):
+    goal_msg = NavigateToPose.Goal()
+    goal_msg.pose.header.frame_id = 'map'
+    goal_msg.pose.header.stamp = stamp
+    goal_msg.pose.pose.position.x = float(pose["x"])
+    goal_msg.pose.pose.position.y = float(pose["y"])
+    goal_msg.pose.pose.position.z = 0.0
+    qx, qy, qz, qw = yaw_to_quaternion(pose["yaw"])
+    goal_msg.pose.pose.orientation.x = qx
+    goal_msg.pose.pose.orientation.y = qy
+    goal_msg.pose.pose.orientation.z = qz
+    goal_msg.pose.pose.orientation.w = qw
+    return goal_msg
+
+
 class Nav2Demo(Node):
     def __init__(self):
         super().__init__('nav2_demo')
@@ -27,18 +44,7 @@ class Nav2Demo(Node):
             self.get_logger().info('Waiting for Nav2 NavigateToPose action server...')
 
     def send_goal(self, pose):
-        goal_msg = NavigateToPose.Goal()
-        goal_msg.pose.header.frame_id = 'map'
-        goal_msg.pose.header.stamp = self.get_clock().now().to_msg()
-        goal_msg.pose.pose.position.x = float(pose["x"])
-        goal_msg.pose.pose.position.y = float(pose["y"])
-        goal_msg.pose.pose.position.z = 0.0
-        qx, qy, qz, qw = yaw_to_quaternion(pose["yaw"])
-        goal_msg.pose.pose.orientation.x = qx
-        goal_msg.pose.pose.orientation.y = qy
-        goal_msg.pose.pose.orientation.z = qz
-        goal_msg.pose.pose.orientation.w = qw
-
+        goal_msg = make_goal(pose, self.get_clock().now().to_msg())
         self.get_logger().info(f"Sending goal: ({pose['x']:.3f}, {pose['y']:.3f}, yaw={pose['yaw']:.3f})")
         send_goal_future = self.client.send_goal_async(goal_msg)
         rclpy.spin_until_future_complete(self, send_goal_future)

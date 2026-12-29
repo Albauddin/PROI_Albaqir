@@ -1,59 +1,134 @@
 #!/bin/bash
 
-# --- LAUNCH TURTLEBOT3 GAZEBO WORLD ---
-# Starts the TurtleBot3 simulation in Gazebo.
-ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py &
-# Save the process ID (PID) so we can kill it later.
-PIDS[0]=$!
-# Give Gazebo time to fully load before starting the next component.
-sleep 5
+set -e
 
-# --- LAUNCH NAV2 LOCALIZATION ---
-# Starts the localization stack, using saved map.
-ros2 launch nav2_bringup localization_launch.py map:=/workspace/data/src/my_cool_project/maps/my_map.yaml &
-PIDS[1]=$!
-# Wait for localization to get ready.
-sleep 5
+case "${1:-}" in
+    "") GUI=false ;;
+    --gui) GUI=true ;;
+    *) echo "Usage: $0 [--gui]" >&2; exit 2 ;;
+esac
 
-# --- LAUNCH FILTER NODE ---
-# Starts custom filter node.
-ros2 launch filters filters.launch.py &
-PIDS[3]=$!
-sleep 4
+cd "$(dirname "$0")"
 
-# --- LAUNCH NAVIGATION2 + RVIZ ---
-# Starts the Navigation2 stack and RViz for visualization.
-ros2 launch turtlebot3_navigation2 navigation2.launch.py use_sim_time:=True map:=/workspace/data/src/my_cool_project/maps/my_map.yaml rviz_config:=/workspace/data/config/tb3_navigation2.rviz &
-PIDS[2]=$!
-sleep 5
+source /opt/ros/humble/setup.bash
+source install/setup.bash
 
-# --- RUN INITIAL POSE PUBLISHER ---
-# Publishes the initial pose to AMCL, so localization can start.
-ros2 run my_cool_project initial_pose_publisher &
-PIDS[4]=$!
-sleep 4
+export TURTLEBOT3_MODEL="${TURTLEBOT3_MODEL:-burger}"
 
-# --- RUN DEMO NODE ---
-# Starts custom demo node.
-ros2 run my_cool_project run_demo &
-PIDS[5]=$!
+ROOT="$(pwd)"
+MAP="$ROOT/src/my_cool_project/maps/my_map.yaml"
+RVIZ_CONFIG="$ROOT/config/tb3_navigation2.rviz"
+TB3_PARAMS="$(ros2 pkg prefix --share turtlebot3_navigation2)/param/humble/${TURTLEBOT3_MODEL}.yaml"
 
-# ---- Ctrl+C trap for clean shutdown ----
+mkdir -p log
+LOG_DIR="$(mktemp -d log/m0-startup.XXXXXX)"
+
+PIDS=()
+
 cleanup() {
-    echo "Caught Ctrl+C, killing all launched processes..."
-    # Kill processes in reverse order: last launched first
-    for (( idx=${#PIDS[@]}-1 ; idx>=0 ; idx-- )) ; do
-        kill ${PIDS[idx]} 2>/dev/null
+    echo "Stopping PROI processes..."
+    for pid in "${PIDS[@]}"; do
+        kill -INT -- "-$pid" 2>/dev/null || true
     done
-    # Extra: Kill anything that might be left behind
-    pkill -9 -f ros2
-    pkill -9 -f gzserver
-    pkill -9 -f gzclient
-    exit
+    sleep 3
+    for pid in "${PIDS[@]}"; do
+        kill -TERM -- "-$pid" 2>/dev/null || true
+    done
 }
 
-# Set trap (catch SIGINT = Ctrl+C)
-trap cleanup SIGINT
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# ---- Wait for all child processes ----
-wait
+start_process() {
+    local name="$1"
+    shift
+    echo "Starting $name..."
+    setsid "$@" > "$LOG_DIR/$name.log" 2>&1 &
+    PIDS+=("$!")
+}
+
+wait_until() {
+    local description="$1"
+    shift
+    local deadline=$((SECONDS + 90))
+
+    echo "Waiting for $description..."
+
+    until "$@" >/dev/null 2>&1; do
+        if (( SECONDS >= deadline )); then
+            echo "Timeout waiting for $description"
+            echo "Check logs in $LOG_DIR"
+            exit 1
+        fi
+        sleep 1
+    done
+
+    echo "$description ready."
+}
+
+lifecycle_active() {
+    timeout 5s ros2 lifecycle get "$1" 2>/dev/null |
+        grep -Fxq 'active [3]'
+}
+
+# 1. Simulation
+start_process gazebo \
+    ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py
+
+wait_until "Odometry" \
+    timeout 5s ros2 topic echo /odom --once
+
+wait_until "LiDAR" \
+    timeout 5s ros2 topic echo /scan --once --qos-reliability best_effort
+
+# 2. Navigation and localization
+start_process nav2 \
+    ros2 launch nav2_bringup bringup_launch.py \
+    use_sim_time:=True \
+    autostart:=True \
+    use_composition:=False \
+    map:="$MAP" \
+    params_file:="$TB3_PARAMS"
+
+wait_until "Map server" lifecycle_active /map_server
+wait_until "AMCL" lifecycle_active /amcl
+
+# 3. Initialize localization
+echo "Publishing initial pose..."
+
+if ! timeout 20s ros2 run my_cool_project initial_pose_publisher; then
+    echo "Initial pose publisher did not exit normally."
+fi
+
+# 4. Verify navigation readiness
+wait_until "Planner" lifecycle_active /planner_server
+wait_until "Controller" lifecycle_active /controller_server
+wait_until "Behavior Tree navigator" lifecycle_active /bt_navigator
+
+# 5. Start probabilistic filters
+if ! "$GUI"; then
+    start_process filters ros2 launch filters filters.launch.py
+fi
+
+# In interactive mode the GUI owns RViz so it can clear cached displays.
+if "$GUI"; then
+    start_process gui env PROI_RVIZ_CONFIG="$RVIZ_CONFIG" PROI_RVIZ_LOG="$ROOT/$LOG_DIR/rviz.log" \
+        ros2 run my_cool_project demo_gui
+    gui_pid=$!
+    echo "Quit or close the controller window to stop the whole stack."
+else
+    start_process rviz rviz2 -d "$RVIZ_CONFIG" --ros-args -p use_sim_time:=true
+    start_process demo ros2 run my_cool_project run_demo
+    echo "PROI demonstration started."
+fi
+echo "Process logs: $LOG_DIR"
+echo "Press Ctrl+C to stop the demonstration."
+
+if "$GUI"; then
+    # Once the controller has canceled navigation and stopped its filters,
+    # exiting the script runs the EXIT trap for this session's process groups.
+    wait "$gui_pid"
+else
+    wait
+fi

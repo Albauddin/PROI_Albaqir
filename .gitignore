@@ -4,3 +4,6 @@ install/
 log/
 *.pyc
 __pycache__/
+
+# Local Docker environment configuration
+.env

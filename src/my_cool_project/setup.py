@@ -38,6 +38,7 @@ setup(
         'console_scripts': [
             'initial_pose_publisher = my_cool_project.initial_pose_publisher:main',
             'run_demo = my_cool_project.run_demo:main',
+            "demo_gui = my_cool_project.demo_gui:main",
         ],
     },
 )

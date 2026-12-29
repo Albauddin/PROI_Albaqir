@@ -1,0 +1,14 @@
+services:
+  proi:
+    environment:
+      DISPLAY: ${DISPLAY}
+      XAUTHORITY: /tmp/proi.xauth
+      QT_X11_NO_MITSHM: "1"
+      QT_QPA_PLATFORM: xcb
+
+      # Portable initial graphics configuration
+      LIBGL_ALWAYS_SOFTWARE: "1"
+
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+      - "${PROI_XAUTHORITY:?Set PROI_XAUTHORITY first}:/tmp/proi.xauth:ro"
