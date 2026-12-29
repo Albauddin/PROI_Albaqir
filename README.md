@@ -9,7 +9,7 @@ This project extends my Probabilistic Robotics university laboratory project. It
 ## System architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
     D[Automatic demo or GUI] -->|Goals| N[Nav2 with AMCL]
     N -->|Velocity| G[Gazebo and TurtleBot3]
     G -->|Scan and odometry| N
