@@ -7,3 +7,11 @@ __pycache__/
 
 # Local Docker environment configuration
 .env
+
+# Generated wheel evaluation data
+/analysis/results/**/*.csv
+/analysis/results/**/*.png
+
+# Temporary evaluation and test artifacts
+/analysis/results/.wheel-*/
+.pytest_cache/

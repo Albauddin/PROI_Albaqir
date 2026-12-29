@@ -4,7 +4,7 @@ This project extends my Probabilistic Robotics university laboratory project. It
 
 **Implemented in M0.** The original estimators use simulated measurements with artificial noise. A Docker environment, readiness checks and an interactive controller make it possible to repeat the route and compare estimates in RViz2. Nav2 uses AMCL for localization throughout.
 
-**Planned work.** The next milestones will replace artificial pose measurements with wheel encoder odometry and LiDAR observations, then evaluate accuracy, robustness, computational cost and uncertainty.
+**M1 in progress.** [Wheel odometry and its initial validation](docs/M1-sensor-modelling.md) are implemented. LiDAR modelling and uncertainty characterization are next. Sensor fusion and comparative evaluation remain planned.
 
 ## System architecture
 
@@ -77,7 +77,7 @@ docker exec -it proi_dev bash -c 'cd /workspace/data && ./start.launch.sh --gui'
 | Milestone | Documentation | Status |
 |---|---|---|
 | M0 | [Development Environment](docs/M0-development-environment.md) | Implemented |
-| M1 | [Sensor Modelling](docs/M1-sensor-modelling.md) | Planned |
+| M1 | [Sensor Modelling](docs/M1-sensor-modelling.md) | In progress |
 | M2 | [Sensor Fusion](docs/M2-sensor-fusion.md) | Planned |
 | M3 | [Experimental Evaluation](docs/M3-experimental-evaluation.md) | Planned |
 | M4 | [Finalization](docs/M4-finalization.md) | Planned |

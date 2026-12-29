@@ -75,17 +75,19 @@ class Controller:
         if self.state != 'READY' or self.filters.process:
             return
         self.mission = mission
+        self.use_filters = selection is not None
         if not self.client.server_is_ready():
             self.finish('FAILED', 'Nav2 unavailable. Check navigation and retry.')
             return
         try:
-            self.filters.start(selection)
+            if self.use_filters:
+                self.filters.start(selection)
         except OSError as exc:
             self.finish('FAILED', str(exc))
             return
         self.started = self.next_goal = monotonic()
         self.state = 'RUNNING'
-        self.message = 'Waiting for selected filter nodes'
+        self.message = 'Waiting for selected filter nodes' if self.use_filters else 'Starting mission'
 
     def send(self):
         goal = make_goal(self.mission[self.index], self.node.get_clock().now().to_msg())
@@ -176,7 +178,7 @@ class Controller:
             return
 
         if self.state == 'RUNNING' and monotonic() >= self.next_goal:
-            if self.filters.expected <= set(self.node.get_node_names()):
+            if not self.use_filters or self.filters.expected <= set(self.node.get_node_names()):
                 self.send()
             elif monotonic() > self.filters.deadline:
                 self.finish('FAILED', 'Selected filters unavailable. Check the GUI log.')

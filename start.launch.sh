@@ -2,10 +2,12 @@
 
 set -e
 
+EVALUATE=false
 case "${1:-}" in
     "") GUI=false ;;
     --gui) GUI=true ;;
-    *) echo "Usage: $0 [--gui]" >&2; exit 2 ;;
+    --evaluate-wheel) GUI=false; EVALUATE=true ;;
+    *) echo "Usage: $0 [--gui|--evaluate-wheel]" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")"
@@ -56,6 +58,10 @@ wait_until() {
     echo "Waiting for $description..."
 
     until "$@" >/dev/null 2>&1; do
+        if [[ -n "${wheel_pid:-}" ]] && ! kill -0 "$wheel_pid" 2>/dev/null; then
+            echo "Wheel node exited. See $LOG_DIR/wheel.log" >&2
+            exit 1
+        fi
         if (( SECONDS >= deadline )); then
             echo "Timeout waiting for $description"
             echo "Check logs in $LOG_DIR"
@@ -99,12 +105,38 @@ echo "Publishing initial pose..."
 
 if ! timeout 20s ros2 run my_cool_project initial_pose_publisher; then
     echo "Initial pose publisher did not exit normally."
+    if "$EVALUATE"; then exit 1; fi
 fi
 
 # 4. Verify navigation readiness
 wait_until "Planner" lifecycle_active /planner_server
 wait_until "Controller" lifecycle_active /controller_server
 wait_until "Behavior Tree navigator" lifecycle_active /bt_navigator
+
+if "$EVALUATE"; then
+    echo "Process logs: $LOG_DIR"
+    start_process wheel "$(ros2 pkg prefix sensor_models)/lib/sensor_models/wheel_odometry_node" \
+        --ros-args -p use_sim_time:=true
+    wheel_pid=$!
+    for topic in /joint_states /odom /wheel/odom; do
+        wait_until "Data on $topic" timeout 5s ros2 topic echo "$topic" --once \
+            --qos-reliability best_effort
+    done
+
+    # The coordinator owns both recording and navigation. Only a complete
+    # mission can request export. Normal completion waits for plotting too.
+    start_process evaluation python3 -u analysis/run_wheel_experiment.py "$wheel_pid"
+    evaluation_pid=$!
+    if wait "$evaluation_pid"; then
+        sed -n '/=== Synchronization ===/,$p' "$LOG_DIR/evaluation.log"
+        exit 0
+    else
+        status=$?
+        tail -n 15 "$LOG_DIR/evaluation.log" >&2
+        echo "Evaluation failed. See $LOG_DIR" >&2
+        exit "$status"
+    fi
+fi
 
 # 5. Start probabilistic filters
 if ! "$GUI"; then
