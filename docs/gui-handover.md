@@ -1,74 +1,130 @@
-# PROI experiment controller handover
+# Interactive Experiment Controller
 
-**29 December 2026 · `improvement/sensor-fusion` · Working-tree prototype**
+[Project overview](../README.md) · [Development environment](M0-development-environment.md) · [Documentation index](README.md)
 
-Use the controller to compare KF, EKF and PF estimates during the same four-goal TurtleBot3 Burger route. Nav2 uses AMCL for localization in every mode. Selecting a filter changes the estimates shown in RViz2. It does not change how Nav2 steers the robot.
+## Objective
 
-**Before transferring this work**, check `git status --short`. At handover, the GUI modules, tests, Docker configuration and other changes were still uncommitted. A fresh checkout of the branch alone may omit them. Preserve the working tree, including untracked source and configuration files. Keep local `.env` settings private.
+Use the PyQt5 controller to run the same TurtleBot3 mission with different state estimators. The GUI controls navigation, filter selection and experiment reset while Gazebo and Nav2 stay running between trials.
 
-## Run the demo
+## Architecture
 
-Use WSL2 Ubuntu with WSLg and Docker Desktop. The container runs Ubuntu 22.04, ROS 2 Humble, Gazebo Classic, Nav2, RViz2 and PyQt5. Run these commands from the repository root in WSL. ROS stays inside `proi_dev`, where the repository is mounted at `/workspace/data`.
-
-For a new environment or after dependency changes, build the image and start the container.
-
-```bash
-export HOST_UID=$(id -u) HOST_GID=$(id -g)
-docker compose -f compose.yaml -f compose.wsl.yaml build proi
-docker compose -f compose.yaml -f compose.wsl.yaml up -d proi
+```mermaid
+flowchart LR
+    S[Startup script] -->|Launch| Q[PyQt5 window]
+    Q -->|Commands and timer| C[ROS 2 controller]
+    C -->|NavigateToPose and cancel| N[Nav2]
+    N -->|Feedback and result| C
+    C -->|Launch or stop| F[Selected filters]
+    C -->|Reset world| G[Gazebo]
+    C -->|Set initial pose| A[AMCL]
+    A -->|Localization| N
+    G -->|Odometry| F
+    G -->|Odometry| C
+    A -->|Pose| C
+    Q -->|Manage process| R[RViz2]
+    F -->|Estimates| R
 ```
 
-Build the workspace and start the interactive session.
+The [Qt window](../src/my_cool_project/my_cool_project/demo_gui.py) uses a 20 ms timer to call `rclpy.spin_once` with zero timeout and advance the [controller](../src/my_cool_project/my_cool_project/demo_controller.py). The controller sends one map-frame pose at a time through `/navigate_to_pose`. It tracks acceptance, result and cancellation futures separately. Feedback must match the current goal ID. Successful waypoints are separated by two seconds.
+
+The [startup script](../start.launch.sh) waits for the GUI process. It passes `PROI_RVIZ_CONFIG` and `PROI_RVIZ_LOG` so the GUI can manage RViz2. Running `ros2 run my_cool_project demo_gui` independently in a sourced container assumes an existing stack. Quit then leaves external processes running, but New Experiment still resets the connected Gazebo world.
+
+## Controller interface
+
+After the [workspace build](../README.md#quick-start), launch from the repository root.
 
 ```bash
-docker exec proi_dev bash -c 'source /opt/ros/humble/setup.bash && cd /workspace/data && colcon build --symlink-install'
 docker exec -it proi_dev bash -c 'cd /workspace/data && ./start.launch.sh --gui'
 ```
 
-For subsequent sessions with the same build, repeat only the last command. Keep that terminal open. The launcher prints the session log directory. It waits for odometry, LiDAR, map server and AMCL, publishes the initial pose, then checks the planner, controller and behavior tree navigator. The GUI opens in **READY**. Filters start on demand.
+Select a filter and mission. The status area shows the state, waypoint number and total, elapsed wall time, remaining distance and outcome.
 
-Omit `--gui` for the original automated run with all three filters. Run one session at a time. Avoid sending goals from RViz or launching additional filters while the GUI controls the robot.
+| Control | Behavior |
+|---|---|
+| Start Demo | Checks Nav2 availability, launches the selection and waits for filter nodes before sending a goal. |
+| Pause | Requests cancellation. Gazebo, filters and elapsed time continue. |
+| Resume | Resends the interrupted waypoint, or continues to the next if the previous goal succeeded during cancellation. |
+| Stop | Ends navigation and stops the filter launch. Keeps the simulator available. |
+| New Experiment | Clears progress, restores the starting pose and refreshes the managed RViz window. |
+| Quit | Requests cancellation and filter cleanup. Closing the window has the same effect. The launcher then shuts down the interactive session. |
 
-## Run two comparable experiments
+## Experiment workflow
 
-1. Choose **Compare all three filters** and the original mission. Press **Start Demo**. Check the waypoint number, remaining distance and filter displays.
-2. Press **Pause** during motion. Wait for **PAUSED**, then **Resume**. Gazebo, filters and the wall-clock timer keep running during a pause.
-3. Press **Stop** or wait for **COMPLETED**. The controller stops its filters. RViz can retain their final estimates for inspection.
-4. Press **New Experiment**. Wait for **READY** and the RViz window to reopen. The robot should be near x = −2.0 m, y = −0.5 m, facing along positive x. Confirm the previous particle cloud and path are gone.
-5. Choose **Kalman Filter** and start again. Expect only the KF estimate alongside the normal navigation displays. AMCL particles may still appear on `/particle_cloud`. The experimental PF publishes on `/particle_filter`.
-6. Press **Quit** or close the controller window to end the entire interactive session. Use **Stop** to keep Gazebo and Nav2 available.
+1. Select **Compare all three filters**, choose the four-goal mission and press **Start Demo**. Avoid sending concurrent goals from RViz.
+2. Pause during motion. Wait for **PAUSED**, then resume. Check the waypoint number and remaining distance.
+3. Stop or wait for completion. Inspect the final estimates before pressing **New Experiment**.
+4. Wait for **READY** and the RViz map to reload. Select **Kalman Filter** and repeat the route. Check that the old PF path and EKF pose have disappeared.
+5. Press **Quit** to end the session.
 
-## Process ownership and code map
+To add a mission, register a nonempty ordered list of dictionaries in the [`MISSIONS` registry](../src/my_cool_project/my_cool_project/run_demo.py). Each dictionary needs `x` and `y` in map-frame metres and `yaw` in radians. The GUI populates its selector from the registry. Keep `POSES` unchanged to preserve the original automated route. If the world or spawn point changes, update the shared initial pose and verify the reset checks against the new map.
 
-| Component | Responsibility |
-| --- | --- |
-| [Startup script](../start.launch.sh) | Starts process groups for Gazebo, Nav2 and the GUI. Waits for the GUI process, then runs the exit trap to stop this session. Automated mode launches filters, RViz and the demo separately. |
-| [Qt window](../src/my_cool_project/my_cool_project/demo_gui.py) | Updates controls every 20 ms, spins ROS once with zero timeout and advances the controller. Owns RViz when the script supplies `PROI_RVIZ_CONFIG` and `PROI_RVIZ_LOG`. |
-| [Controller](../src/my_cool_project/my_cool_project/demo_controller.py) | Owns the NavigateToPose action client, waypoint index, elapsed time, filter launch process and state transitions. |
-| [Mission registry](../src/my_cool_project/my_cool_project/run_demo.py) | Shares the original poses and goal builder with automated mode. |
-| [Reset sequence](../src/my_cool_project/my_cool_project/experiment_reset.py) and [initial pose](../src/my_cool_project/my_cool_project/initial_pose_publisher.py) | Restore Gazebo model poses and initialize AMCL using the same map pose and covariance as startup. |
-| [Filter launch](../src/filters/launch/filters.launch.py) | Accepts `filter:=kf`, `filter:=ekf`, `filter:=pf` or `filter:=all` (default). Every selection includes `ground_truth_checker`. |
-| [RViz configuration](../config/tb3_navigation2.rviz) | Defines the map frame and displays for `/kf_pose`, `/ekf_pose`, `/particle_filter` and `/pf_path`. |
-| [Executable registration](../src/my_cool_project/setup.py) and [manifest](../src/my_cool_project/package.xml) | Register `demo_gui` and declare ROS runtime and test dependencies. |
+## State machine
 
-Running `ros2 run my_cool_project demo_gui` directly in a sourced container expects an existing simulation and Nav2 stack. In this mode the GUI does not manage external RViz windows or shut down external Gazebo and Nav2 processes. **New Experiment still resets the connected Gazebo world.**
+```mermaid
+stateDiagram-v2
+    [*] --> READY
+    READY --> RUNNING: Start
+    READY --> FAILED: Start unavailable
+    RUNNING --> PAUSING: Pause or Stop
+    PAUSING --> PAUSED: Pause resolved
+    PAUSING --> STOPPED: Stop resolved
+    PAUSED --> RUNNING: Resume
+    PAUSED --> STOPPED: Stop
+    RUNNING --> COMPLETED: Final goal reached
+    PAUSING --> COMPLETED: Final goal wins race
+    RUNNING --> FAILED: Navigation or filter failure
+    PAUSING --> FAILED: Goal failure
+    PAUSED --> FAILED: Filter launch exits
+    READY --> RESETTING: New Experiment
+    COMPLETED --> RESETTING: New Experiment
+    STOPPED --> RESETTING: New Experiment
+    FAILED --> RESETTING: Retry
+    RESETTING --> READY: Pose verified
+    RESETTING --> FAILED: Timeout or service error
+```
 
-## State and reset behavior
+If acceptance is pending, the controller waits for the goal handle before canceling. A cancellation acknowledgement alone does not establish that motion has ended. The controller waits for the terminal result. Between goals, pause and stop can resolve immediately. Rejection, abort or unexpected cancellation ends the run in **FAILED**.
 
-| State | What happens next |
-| --- | --- |
-| READY | Start checks the action server and launches the selection. The controller allows 15 seconds for the expected filter node names to appear. |
-| RUNNING | Sends one map-frame pose at a time. Success advances the index. The controller waits two seconds between goals. |
-| PAUSING | Pause or Stop waits for a pending goal handle, requests cancellation and checks the terminal result. A cancellation acknowledgement alone is insufficient. |
-| PAUSED | Resume resends the interrupted waypoint. If success raced cancellation, the completed waypoint is skipped. |
-| COMPLETED, STOPPED or FAILED | Filters shut down. New Experiment becomes available after their launch process exits. Rejection, abort and unexpected cancellation fail the run. |
-| RESETTING | Start remains disabled while the robot pose is verified. A 20-second timeout reports failure and permits a retry. |
+## Filter selection
 
-New Experiment calls `/reset_world` (std_srvs/Empty). **All models reset**, while simulation time continues. After a 0.5-second settling interval, odometry must be within 5 cm of the target. The controller calls `/set_initial_pose` (nav2_msgs/SetInitialPose), then checks `/amcl_pose` within 25 cm and rechecks `/odom`. Both orientation checks require an absolute quaternion w above 0.995.
+The [launch file](../src/filters/launch/filters.launch.py) creates one process per selected estimator and a shared `ground_truth_checker`. The GUI tracks one launch subprocess and allows 15 seconds for the expected node names to appear. On completion, stop or failure, it sends SIGINT to the launcher and waits for exit before enabling another run.
 
-In parallel, the GUI replaces its RViz process. Stopping a pose publisher leaves the last PoseWithCovariance display visible. Reloading the saved configuration clears those poses, particle data and paths. Unsaved view changes are lost. READY confirms the pose checks. RViz may still be loading.
+| Selection | Launch argument | Nodes | RViz topics |
+|---|---|---|---|
+| Kalman Filter | `filter:=kf` | `/kf_node` | `/kf_pose` |
+| Extended Kalman Filter | `filter:=ekf` | `/ekf_node` | `/ekf_pose` |
+| Particle Filter | `filter:=pf` | `/pf_node` | `/particle_filter`, `/pf_path` |
+| Compare all three | `filter:=all` (default) | All three | All of the above |
 
-## Troubleshooting
+AMCL supplies localization to Nav2 in every mode. Its `/particle_cloud` may remain visible during a KF-only run. The experimental PF publishes its own cloud on `/particle_filter`. Avoid separate filter launches on the same ROS domain.
+
+## Experiment reset
+
+The [reset sequence](../src/my_cool_project/my_cool_project/experiment_reset.py) shares the [startup pose](../src/my_cool_project/my_cool_project/initial_pose_publisher.py) near (−2.0, −0.5) m, facing positive x.
+
+1. Call `/reset_world` to reset **all Gazebo models** without rewinding simulation time.
+2. Wait at least 0.5 seconds and check that fresh `/odom` data places the robot within 5 cm of the target.
+3. Call `/set_initial_pose` and verify `/amcl_pose` within 25 cm. Recheck odometry. Both orientation checks require an absolute quaternion w above 0.995.
+4. Return to **READY** on success. A 20-second timeout reports the failed phase and permits a retry.
+
+RViz retains the last covariance poses when publishers disappear. In parallel with reset, the GUI reopens RViz with the [saved configuration](../config/tb3_navigation2.rviz) to clear old poses, particles and paths. Unsaved view changes are lost. Rendering may continue loading after pose verification.
+
+## Testing and validation
+
+Run the [controller tests](../src/my_cool_project/test/test_demo_controller.py) from the WSL repository root after building.
+
+```bash
+docker exec proi_dev bash -c 'source /opt/ros/humble/setup.bash && cd /workspace/data && source install/setup.bash && python3 -m pytest -q src/my_cool_project/test/test_demo_controller.py'
+```
+
+| Evidence | Coverage |
+|---|---|
+| Eight passing automated cases | Mocked action and filter interactions cover pause, resume, completion, restart, stop, rejection, abort, cancellation, unavailable Nav2, a success race and reset readiness or timeout. |
+| Simulated action server | Real filter processes exercised all four selections, consecutive experiments and four-goal completion. |
+| Live Gazebo and Nav2 | Startup, navigation feedback, pause, resume, stop, pose reset, switching from all filters to KF, RViz replacement and shutdown were exercised. Observed reset odometry was approximately (−1.99994, −0.50000) m. |
+| Developer demonstration | The developer confirmed four-waypoint navigation. This does not establish full-route coverage for every GUI selection. |
+
+## Known limitations
 
 Use the directory printed at startup under `log/m0-startup.*`. In interactive mode, filter output goes to `gui.log`. RViz appends to `rviz.log` across resets.
 
@@ -94,16 +150,23 @@ ros2 topic echo /odom --once --field pose.pose
 ros2 topic info /kf_pose --verbose
 ```
 
-## Verification and next work
+## Lessons learned
 
-Run the [controller tests](../src/my_cool_project/test/test_demo_controller.py) from the WSL repository root after building.
+### Making experiments easier to demonstrate
 
-```bash
-docker exec proi_dev bash -c 'source /opt/ros/humble/setup.bash && cd /workspace/data && source install/setup.bash && python3 -m pytest -q src/my_cool_project/test/test_demo_controller.py'
-```
+The original implementation started the demonstration
+automatically. I wanted more control over when an experiment
+starts and which filter is demonstrated, without repeatedly
+entering terminal commands.
 
-Implementation testing recorded eight passing controller cases. These use mocked actions and filter processes. A separate simulated action server exercised four-goal completion and consecutive filter selections. Live Gazebo checks covered startup, pause, resume, stop, pose restoration, switching from all filters to KF with a new RViz process, and session shutdown. The observed reset position was approximately (−1.99994, −0.50000) m.
+### Repeating experiments
 
-**Remaining acceptance check:** drive all four waypoints to completion in Gazebo, then repeat with another filter. Confirm the path and arrows visually after reset, record any navigation failures and retain the session logs. Investigate the RViz shutdown crash and add bounded recovery for lost Nav2 results.
+Resetting the robot position and restarting the selected
+filters makes it easier to demonstrate different estimators
+under similar starting conditions.
 
-To add a mission, register a nonempty ordered list of dictionaries in `MISSIONS` in `run_demo.py`. Each dictionary needs `x` and `y` in map-frame metres and `yaw` in radians. The GUI populates its selector from the registry. Keep `POSES` unchanged to preserve the original automated route. If the world or spawn point changes, update the shared initial pose and verify the reset checks against the new map.
+### Pausing autonomous navigation
+
+To implement pause and resume, the controller cancels the
+active navigation goal, remembers the current waypoint and
+resends it when the experiment resumes.
