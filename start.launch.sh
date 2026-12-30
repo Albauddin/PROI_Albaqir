@@ -100,29 +100,60 @@ wait_until "LiDAR" \
     timeout 5s ros2 topic echo /scan --once --qos-reliability best_effort
 
 # 2. Navigation and localization
-start_process nav2 \
-    ros2 launch nav2_bringup bringup_launch.py \
-    use_sim_time:=True \
-    autostart:=True \
-    use_composition:=False \
-    map:="$MAP" \
-    params_file:="$TB3_PARAMS"
+if "$LIDAR" && [[ "${PROI_LIDAR_EXPERIMENT:-mission}" == "stationary" ]]; then
 
-wait_until "Map server" lifecycle_active /map_server
-wait_until "AMCL" lifecycle_active /amcl
+    echo "Controlled calibration: starting standalone map server."
 
-# 3. Initialize localization
-echo "Publishing initial pose..."
+    start_process map_server \
+        ros2 run nav2_map_server map_server \
+        --ros-args -p use_sim_time:=true -p yaml_filename:="$MAP"
 
-if ! timeout 20s ros2 run my_cool_project initial_pose_publisher; then
-    echo "Initial pose publisher did not exit normally."
-    if "$EVALUATE"; then exit 1; fi
+    wait_until "Map server lifecycle service" \
+        timeout 5s ros2 lifecycle get /map_server
+
+    timeout 30s ros2 lifecycle set /map_server configure
+    timeout 30s ros2 lifecycle set /map_server activate
+
+    wait_until "Map server" lifecycle_active /map_server
+
+else
+    # 2. Navigation and localization
+    start_process localization \
+        ros2 launch nav2_bringup localization_launch.py \
+        use_sim_time:=True \
+        autostart:=True \
+        use_composition:=False \
+        map:="$MAP" \
+        params_file:="$TB3_PARAMS"
+
+    wait_until "Map server" lifecycle_active /map_server
+    wait_until "AMCL" lifecycle_active /amcl
+
+    # 3. Initialize localization
+    echo "Publishing initial pose..."
+
+    if ! timeout 20s ros2 run my_cool_project initial_pose_publisher; then
+        echo "Initial pose publisher did not exit normally."
+        if "$EVALUATE"; then exit 1; fi
+    fi
+
+    # Wait until AMCL has established map -> odom.
+    wait_until "AMCL map transform" bash -c \
+        'timeout 6s ros2 run tf2_ros tf2_echo map odom 2>/dev/null | grep -q "Translation:"'
+
+    # Start navigation only after successful localization.
+    start_process nav2 \
+        ros2 launch nav2_bringup navigation_launch.py \
+        use_sim_time:=True \
+        autostart:=True \
+        use_composition:=False \
+        params_file:="$TB3_PARAMS"
+
+    # 4. Verify navigation readiness
+    wait_until "Planner" lifecycle_active /planner_server
+    wait_until "Controller" lifecycle_active /controller_server
+    wait_until "Behavior Tree navigator" lifecycle_active /bt_navigator
 fi
-
-# 4. Verify navigation readiness
-wait_until "Planner" lifecycle_active /planner_server
-wait_until "Controller" lifecycle_active /controller_server
-wait_until "Behavior Tree navigator" lifecycle_active /bt_navigator
 
 if "$EVALUATE"; then
     echo "Process logs: $LOG_DIR"

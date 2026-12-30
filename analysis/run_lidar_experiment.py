@@ -1,6 +1,8 @@
 """Start ICP after stationary wheel reset, then supervise the shared mission."""
 from collections import deque
 import math
+import csv
+from time import monotonic
 import os
 from pathlib import Path
 import signal
@@ -56,6 +58,40 @@ def icp_command(initial):
     return cmd
 
 
+def stationary_experiment(node, pid, fresh, duration):
+    """Observe stationary poses using simulation timestamps."""
+
+    wait_for(
+        node,
+        lambda: fresh() and node.matched >= 2,
+        pid,
+        "fresh synchronized measurements"
+    )
+
+    def wait_until_stamp(target, description):
+        def reached():
+            if monotonic() - node.last_match > 5:
+                raise TimeoutError("Synchronized measurements stopped")
+            return fresh() and node.data.rows[-1][0] >= target
+
+        wait_for(
+            node, reached, pid, description,
+            timeout=max(120, duration * 10)
+        )
+
+    warmup_end = node.data.rows[-1][0] + 2_000_000_000
+    wait_until_stamp(warmup_end, "stationary warm-up")
+
+    start_ns = node.data.rows[-1][0]
+    end_ns = start_ns + round(duration * 1e9)
+
+    print(f"Starting stationary experiment: {duration} s")
+    wait_until_stamp(end_ns, "stationary recording")
+
+    print("Stationary experiment completed.")
+    return start_ns, end_ns
+
+
 def supervise(node, pid, process):
     def alive():
         check_wheel(pid)
@@ -70,8 +106,67 @@ def supervise(node, pid, process):
                 all(stream and abs(now - stream[-1][0]) < 1_000_000_000
                     for stream in (d.gt, d.wheel, d.scans, d.rows)))
 
-    run_mission(node, Controller(node), pid, monitor=fresh)
-    node.data.export(before_publish=alive)
+    mode = os.getenv("PROI_LIDAR_EXPERIMENT", "mission")
+
+    if mode == "mission":
+        run_mission(node, Controller(node), pid, monitor=fresh)
+        node.data.export(before_publish=alive)
+
+    elif mode == "mission_validation":
+        root = Path(os.environ["PROI_CALIBRATION_RUN_DIR"])
+        root.mkdir(parents=True, exist_ok=False)
+
+        start_ns = None
+
+        def mark_start():
+            nonlocal start_ns
+            start_ns = node.get_clock().now().nanoseconds
+
+        run_mission(
+            node, Controller(node), pid,
+            monitor=fresh, on_start=mark_start
+        )
+
+        end_ns = node.data.rows[-1][0]
+
+        node.data.export(root=root, before_publish=alive)
+
+        with (root / "experiment_window.csv").open("w") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                ["mode", "start_ns", "end_ns", "duration_s"]
+            )
+            writer.writerow([
+                mode, start_ns, end_ns,
+                (end_ns - start_ns) / 1e9
+            ])
+
+    elif mode == "stationary":
+        duration = float(os.getenv("PROI_STATIONARY_DURATION_S", "30"))
+
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid stationary duration")
+
+        root = Path(os.environ["PROI_CALIBRATION_RUN_DIR"])
+        root.mkdir(parents=True, exist_ok=False)
+
+        start_ns, end_ns = stationary_experiment(
+            node, pid, fresh, duration
+        )
+
+        node.data.export(root=root, before_publish=alive)
+
+        with (root / "experiment_window.csv").open("w") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                ["mode", "start_ns", "end_ns", "duration_s"]
+            )
+            writer.writerow(
+                [mode, start_ns, end_ns, duration]
+            )
+
+    else:
+        raise ValueError(f"Unknown experiment mode: {mode}")
 
 
 def main(pid, logs):

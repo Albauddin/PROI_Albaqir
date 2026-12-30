@@ -57,7 +57,7 @@ def reset_wheel(pid):
         node.destroy_node()
 
 
-def run_mission(node, controller, pid, monitor=None):
+def run_mission(node, controller, pid, monitor=None, on_start=None):
     """Drive the shared route only while the recorder supplies fresh matches."""
     def healthy():
         return monitor is None or monitor()
@@ -68,6 +68,9 @@ def run_mission(node, controller, pid, monitor=None):
 
     wait_for(node, ready, pid, "two fresh synchronized samples and Nav2")
     print("Synchronized measurements received. Starting four-waypoint mission.")
+    if on_start is not None:
+        on_start()
+
     controller.start(POSES, selection=None)
     previous = -1
     try:

@@ -174,7 +174,144 @@ $$
 | $L$, $d_{\mathrm{final}}$ | Path length per stream and endpoint separation | m |
 | $v_w-v_g$, $\omega_w-\omega_g$ | Velocity errors used for the two velocity RMSE values | m/s, rad/s |
 
-The [model tests](../src/sensor_models/test/test_wheel_odometry.cpp) cover integration, turning, reset and invalid parameters. The [evaluation tests](../analysis/test_wheel_evaluation.py) exercise synchronization, failure handling and safe replacement. A ROS service test checks the compiled node against synthetic joint messages. Automated interruption testing passed. Manual interruption testing is deferred.
+## Mathematical and integration tests
+
+**22 C++ cases passed across three test executables. All 45 Python cases passed.** The Python count includes parameterized inputs, mission supervision and file handling. The reset case runs the compiled ROS node with synthetic joint messages. The figures and assertions below use synthetic fixtures. [Gazebo results](#results) follow separately.
+
+![Synthetic wheel travel and rotation, cardinal LiDAR beams and rejected ranges, ICP inliers and measured iteration errors, wrapped interpolation and a residual covariance ellipse](assets/m1/mathematical_tests.png)
+
+<details>
+<summary><strong>Wheel odometry · 11 C++ cases passed</strong></summary>
+
+[WheelOdometryTest source](../src/sensor_models/test/test_wheel_odometry.cpp). Each update takes left and right wheel increments in radians. Radius is 0.033 m and separation is 0.160 m. Pose triples are (x in m, y in m, yaw in rad). Each numeric assertion uses an absolute tolerance of `1e-9`.
+
+| Test | Setup and property | Expected assertion |
+|---|---|---|
+| `Stationary` | No wheel motion (0, 0) | Pose (0, 0, 0) |
+| `Forward` | Equal increments (+1, +1) | (0.033, 0, 0) |
+| `Backward` | Equal increments (−1, −1) | (−0.033, 0, 0) |
+| `Counterclockwise` | Opposite increments (−1, +1) | (0, 0, +0.4125) |
+| `Clockwise` | Opposite increments (+1, −1) | (0, 0, −0.4125) |
+| `CurvedMotion` | One unequal step (+1, +2), midpoint heading 0.103125 | x = 0.0495 cos(0.103125), y = 0.0495 sin(0.103125), yaw = 0.20625 |
+| `Reset` | Move (+2, +3), then reset | (0, 0, 0) |
+| `AngleNormalization` | (−10, +10) produces an unwrapped turn of 4.125 rad | Yaw = 4.125 − 2π |
+| `AccumulatedMotion` | Ten (+1, +1) steps | (0.33, 0, 0) |
+| `RotatedForwardMotion` | Start at (0, 0, π/2), then (+1, +1) | (0, 0.033, π/2) |
+| `InvalidParameters` | Construct with zero radius or −0.1 m separation | Each throws `std::invalid_argument` |
+
+</details>
+
+<details>
+<summary><strong>LiDAR preprocessing · 4 C++ cases passed</strong></summary>
+
+[LiDAR tests](../src/sensor_models/test/test_lidar_observation.cpp). Beams start at zero radians. Valid ranges span 0.12–3.5 m inclusive. Counts and indices are exact. Coordinate and angle checks use absolute tolerance `1e-6`.
+
+| Test | Input | Expected assertion |
+|---|---|---|
+| `CardinalDirections` | Four 1 m returns spaced by π/2 | Four points in order (1, 0), (0, 1), (−1, 0), (0, −1) m |
+| `RejectInvalidRanges` | 0.05, +∞, −∞, NaN, 4 and 1 m at 0.1 rad increments | One point remains at original beam index 5 and angle 0.5 rad |
+| `RangeBoundaries` | Both endpoint values, also supplied as the limits | Both accepted |
+| `EmptyScan` | Empty range vector | Empty point vector |
+
+</details>
+
+<details>
+<summary><strong>Occupancy maps and ICP · 7 C++ cases passed</strong></summary>
+
+[ICP test executable](../src/sensor_models/test/test_icp.cpp) contains three `OccupancyMap` and four `ICP` cases. Positions and distances are in metres, angles in radians. Floating-point comparisons use absolute tolerance `1e-6`. Counts and Boolean flags are exact.
+
+| Test | Setup and property | Expected assertion |
+|---|---|---|
+| `ConvertOccupiedCells` | 2 × 2 grid [0, 100, −1, 100], 0.05 m cells, identity origin | Two occupied centres (0.075, 0.025) and (0.075, 0.075) |
+| `RotatedOrigin` | One occupied 0.1 m cell, origin (1, 2, π/2) | One centre at (0.95, 2.05) |
+| `BoundaryExtraction` | Occupied 3 × 3 block inside a free 5 × 5 grid, 0.01 m cells | All cells give 9 points. Boundary mode at threshold 65 gives 8. |
+| `NearestNeighbourAndOutlierRejection` | Move (0, 0), (1, 0), (10, 10) by (1, 2, π/2). Targets (1.02, 2), (1.03, 3). Gate 0.2 m. | Two matches with distances 0.02 and 0.03. Distant point excluded. |
+| `RecoverRigidTransformation` | Pair the origin and unit-axis endpoints with their images under (2, −1, 0.523598775598) | SVD fit succeeds and recovers all three transform components |
+| `CompleteAlignment` | Transform (0, 0), (1, 0), (0, 1), (1.5, 0.7), (0.5, 2) by (0.5, −0.3, 0.2). Add source outlier (10, 10). Start at (0.4, −0.25, 0.15). | Converges with 5 matches, recovers the target pose and yields RMSE within `1e-6` m of zero |
+| `InsufficientCorrespondences` | Source (0, 0), target (10, 10), identity guess | No convergence and zero matches |
+
+The plotted crosses show the initial guess. White dots show the fitted points inside the target rings. The generator omits the outlier from the view but includes it in the solve. The default solve took two iterations in the reproduction run. Rerunning from the same guess with limits 0, 1 and 2 gave correspondence RMSE of `7.97093e-2`, `3.38573e-16` and `2.24803e-16` m. The final two values are at floating-point precision. Only the final alignment is asserted by GoogleTest.
+
+</details>
+
+<details>
+<summary><strong>Wheel evaluation and ROS reset · 18 Python cases passed</strong></summary>
+
+[Wheel evaluation tests](../analysis/test_wheel_evaluation.py). The shared fixture supplies matching reference and wheel poses at seconds 1 and 2, with x equal to the timestamp in metres. Counts in parentheses identify parameterized cases. Python `≈` below means `pytest.approx` with default relative tolerance `1e-6` or absolute tolerance `1e-12` unless specified.
+
+| Test | Setup | Expected assertion |
+|---|---|---|
+| `test_replace` | Export two pairs, append the pair at second 3, export again | Initial file set equals `FILES`. Same `latest` path, changed metric bytes and no sibling directory. |
+| `test_failed_export` (5) | Missing wheel data, 1 ns offset, plot exception, missing plots or wheel exit before publication | `ValueError` or `RuntimeError`. Previous metrics text preserved and staging directory removed. |
+| `test_bad_stamp` (3) | After second 2, send −1, 1 or 2 | Negative, reversed and duplicate times each raise `ValueError` |
+| `test_missing_stream_blocks_mission` | Only reference data, mocked clock advances 31 s | `TimeoutError` before controller start |
+| `test_mission` (4) | Mock completion at index 4, failure, stop or apparent completion at index 3 | Start once with `POSES` and no filters. Only completion at 4 returns normally. Others raise `RuntimeError`. |
+| `test_reset_service_and_baseline` | Run the remapped node. Move 0 → 1 rad, reset, send NaN, then 100 → 100 → 101 rad. Rewind time and repeat 50 rad. | Reset succeeds. NaN adds no output. Stamps exactly [2, 5, 6, 2] s, x ≈ [0.033, 0, 0.033, 0] m, first post-reset velocity exactly zero. |
+| `test_stalled_stream_cancels_mission` | Advance 6 s without a match | `TimeoutError` containing `odometry stopped` and one `interrupt(stop=True)` |
+| `test_stalled_goal_has_deadline` | Keep measurements fresh but advance 301 s on one goal | `TimeoutError` containing `Navigation` and one stop request |
+| `test_wheel_exit_blocks_mission` | Mock a missing wheel process | `RuntimeError` containing `process exited` before controller start |
+
+</details>
+
+<details>
+<summary><strong>LiDAR synchronization and evaluation · 21 Python cases passed</strong></summary>
+
+[LiDAR evaluation tests](../analysis/test_lidar_evaluation.py). The common fixture moves reference x from 10 to 11 m over 100 ms. Wheel x runs from 2 to 3 m with a 50 ms midpoint and a map start at x = 10 m. ICP poses at 25 and 75 ms have a deliberate 1 m lateral bias and π/2 yaw. Three scans occur at 25, 50 and 75 ms.
+
+| Test | Setup | Expected assertion |
+|---|---|---|
+| `test_common_time_and_absolute_bias` | Interpolate both streams at ICP times | Rows at 25 and 75 ms, both x arrays [10.25, 10.75]. Wheel RMSE 0, ICP RMSE and final error 1 m, yaw RMSE 90°, path 0.5 m, publication ≈ 200/3%, frequency 20 Hz. |
+| `test_wrap_and_heading_error` | Interpolate (0, 0, 179°) → (2, 4, −179°) halfway. Compare constant 179° reference with −179° ICP. | Midpoint (1, 2), absolute yaw ≈ 180°, heading RMSE ≈ 2° |
+| `test_rotated_wheel_origin` | Pose (4, 6, π), wheel origin (4, 5, π/2), map start (−2, −1, 0) | Map pose ≈ (−1, −1, π/2) |
+| `test_no_extrapolation_or_wide_gaps` | Timestamps 10 and 20 ns, limit 9 ns | Requests at 9, 15 and 21 return `None`. Exact time 20 returns (2, 2, 0). |
+| `test_delayed_bracket_and_coverage` | Withhold final wheel sample, add ICP at 120 ms, then restore wheel data | One row initially, then 2 synchronized, 1 rejected and coverage ≈ 200/3% |
+| `test_invalid_stream` (5) | After timestamp 1, append 1, 0, −1, a NaN value or an infinite value | Each raises `ValueError` |
+| `test_invalid_gap` (4) | Set gap to 0, −1, NaN or +∞ | Each constructor call raises `ValueError` |
+| `test_insufficient_data` (4) | Remove wheel, reference, ICP or scan data individually | Each evaluation raises `ValueError` |
+| `test_isolated_publication_and_failure` | Seed wheel metrics, export LiDAR, then force plot failure | Exact `OUTPUTS` under `lidar/latest`. `RuntimeError` preserves both sets of metrics and leaves no staging directory. |
+| `test_reset_precedes_icp_and_cleanup` | Mock reset, recorder, launch and supervision | Reset once before recorder → launch → run. Check simulation time, surface-only map, start (−1.999919, −0.500001), one SIGINT and one wait. |
+| `test_icp_exit_prevents_export` | Mock ICP exit code 1 | `RuntimeError` containing `ICP node exited` and no export |
+
+</details>
+
+<details>
+<summary><strong>Uncertainty characterization · 6 Python cases passed</strong></summary>
+
+[Uncertainty tests](../analysis/test_uncertainty_summary.py). Positions are in metres. Yaw is stored in radians and expressed here in degrees for readability.
+
+| Test | Setup and property | Expected assertion |
+|---|---|---|
+| `test_angle_wrap` | Normalize 181° | ≈ −179° |
+| `test_local_motion_frame` | Move (0, 0) → (0, 2) at constant 90° heading | Local motion [2, 0, 0]. NumPy `atol=1e-12`, `rtol=1e-7`. |
+| `test_wrapped_heading_interpolation` | CSV endpoints at 0 and 100 ms, x from 0 to 2, yaw 179° → −179° | At 50 ms, x ≈ 1 and wrapped yaw difference from π within `1e-10` rad |
+| `test_reject_large_interpolation_gap` | Sample 100 ms between endpoints 0 and 200 ms | `ValueError` containing `gap` |
+| `test_noise_statistics` | Residual rows (1, 2, 3), (3, 4, 5), (5, 6, 7) | Bias [3, 4, 5], every sample covariance entry 4, uncentered moment EᵀE/3 for residual matrix E. NumPy `rtol=1e-7`, `atol=0`. |
+| `test_model_export` | Use (0.1, 0.2, 0.01), (0.2, 0.1, −0.01), (0, 0, 0) for both sensors and reload the YAML | Exact wheel interval 0.2 s, wheel count 3, LiDAR frame `map` and bias correction `False` |
+
+The statistics fixture is collinear. Its planar covariance has only one nonzero eigenvalue. The illustration therefore uses the three **export** residuals. The cross marks their mean. The ellipse uses the eigenvectors and square roots of the eigenvalues of their x/y sample covariance. It illustrates one standard deviation along each principal axis. The export test checks YAML fields, not ellipse coverage or real sensor calibration.
+
+</details>
+
+<details>
+<summary><strong>Reproduce the checks and regenerate the figure</strong></summary>
+
+Run from the repository root in WSL with `proi_dev` running. Choose an unused ROS domain for the remapped reset test. No Gazebo session is required.
+
+```bash
+docker exec -it proi_dev bash
+cd /workspace/data
+source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select sensor_models my_cool_project
+source install/setup.bash
+export ROS_DOMAIN_ID=98
+ctest --test-dir build/sensor_models --output-on-failure -R '^test_(wheel_odometry|lidar_observation|icp)$'
+python3 -m pytest -v analysis/test_wheel_evaluation.py analysis/test_lidar_evaluation.py analysis/test_uncertainty_summary.py
+python3 docs/scripts/mathematical_tests.py
+```
+
+The [figure generator](scripts/mathematical_tests.py) compiles a temporary C++ program against the project headers. It replays the wheel and scan inputs and reads the `CompleteAlignment` setup from the test source. It runs the original solver at successive iteration limits, evaluates the wrapped interpolation fixture with `sample_poses` and passes the export residuals to `noise_statistics`. Matplotlib produces one [3200 × 2320 PNG](assets/m1/mathematical_tests.png). Robot outlines and direction arrows are schematic.
+
+</details>
 
 ## Results
 
