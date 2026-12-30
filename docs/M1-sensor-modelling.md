@@ -1,178 +1,232 @@
 # M1 — Sensor Modelling
 
-[Project overview](../README.md) · [Development environment](M0-development-environment.md) · [Documentation index](README.md)
+[Project overview](../README.md) · [Evaluation guide](../analysis/lidar-evaluation.md) · [Documentation index](README.md)
 
-**In progress.** Wheel odometry and initial validation are complete. LiDAR modelling and sensor uncertainty characterization remain open.
+**Completed for the M1 scope.** The Burger now provides wheel-derived motion and a LiDAR scan-to-map pose estimate. The [calibration file](../config/sensor_uncertainty.yaml) records their observed uncertainty in simulation. M2 sensor fusion remains planned.
 
-## Objective
-
-Estimate the TurtleBot3 Burger’s planar motion from wheel joint angles and compare it with Gazebo’s world-state reference. This establishes a baseline for the motion input to M2 while Nav2 continues to navigate using AMCL.
+[Sensor models](#sensor-models) · [Evaluation](#evaluation-and-synchronization) · [Calibration](#calibration-and-model-export) · [Numerical results](#operational-uncertainty) · [67 test cases](#mathematical-and-integration-tests) · [Trajectory results](#results)
 
 ## Sensor architecture
 
 ```mermaid
 flowchart TD
-    G[Gazebo Classic and TurtleBot3 Burger] -->|World state| O["Reference /odom"]
-    G -->|Wheel angles| J["/joint_states"]
-    J --> W[Wheel odometry node]
-    W --> P["/wheel/odom"]
-    O --> E[Exact timestamp matching]
-    P --> E
-    E --> A[Align initial poses]
-    A --> R[Errors, metrics and plots]
-    G -->|Laser scans| N[Nav2 with AMCL]
-    O --> N
-    N -->|Velocity commands| G
+    G[Gazebo Classic and Burger] -->|Joint states| W[Wheel integration]
+    G -->|Scan| P[Cartesian points in base frame]
+    M[Map server] -->|Occupied cell boundaries| I[Point-to-point ICP]
+    P --> I
+    W -->|Relative motion from wheel origin| I
+    S[Configured initial pose] --> I
+    W -->|Local odometry| E[Recorder and evaluator]
+    I -->|Map pose at scan time| E
+    G -->|World-state odometry| E
+    E -->|Calibration windows| U[Residual statistics and YAML]
 ```
 
-The experimental branch only observes motion. It publishes no additional TF transforms and leaves the navigation stack’s odometry and localization unchanged.
+The experimental estimators publish no extra TF transforms. During missions, AMCL supplies Nav2 localization. Neither AMCL nor the Gazebo reference enters the ICP fit. The original demonstration filters run separately from M1 evaluation.
 
-## Gazebo sensor investigation
+## Sensor models
 
-With Gazebo ROS plugins **3.9.0**, the Burger differential-drive plugin defaults to world-state odometry. Consequently, `/odom` serves as the simulation reference. Its published covariance entries are predefined parameters. They do not measure the uncertainty observed in these experiments.
+### Differential-drive wheel odometry
 
-The `/joint_states` stream provides continuous simulated wheel angles. The custom model uses successive differences directly, without adding artificial noise.
+The Burger differential-drive plugin in Gazebo ROS plugins 3.9.0 defaults to world-state odometry. The evaluator uses `/odom` as its reference. Its predefined covariance fields do not establish measured uncertainty.
 
-| Parameter | Value | Interpretation |
-|---|---:|---|
-| Wheel radius | 0.033 m | Half the configured 0.066 m diameter |
-| Wheel separation | 0.160 m | Distance between the wheel centres |
-| Configured update rate | 30 Hz | Differential drive and joint-state publishers |
-| Observed sampling interval | 34 ms | Simulation timestamps in Automated 2 |
+The [wheel node](../src/sensor_models/src/wheel_odometry_node.cpp) reads continuous angles from `wheel_left_joint` and `wheel_right_joint` in `/joint_states`. The configured update rate is 30 Hz. The recorded Automated 2 interval was 34 ms. Velocity uses the actual positive timestamp difference.
 
-The node calculates elapsed time from each pair of joint timestamps. It does not assume an exact 1/30 s period.
+The [model](../src/sensor_models/include/sensor_models/wheel_odometry.hpp) uses radius $r=0.033$ m and separation $b=0.160$ m. For each wheel $i$ (left L or right R), angular increments in radians give signed travel in metres. The mean gives centre displacement and the difference gives heading change.
 
-## Differential-drive mathematical model
+```math
+\Delta\phi_i=\phi_{i,k}-\phi_{i,k-1},\qquad \Delta s_i=r\,\Delta\phi_i
+```
 
-| Symbol | Meaning | Unit |
-|---|---|---|
-| $i \in \{L,R\}$, $k$ | Left or right wheel and sample index | — |
-| $r$, $b$ | Wheel radius and separation | m |
-| $\phi_{i,k}$, $\Delta\phi_i$ | Continuous wheel angle and increment | rad |
-| $\Delta s_i$, $\Delta s$ | Wheel travel and signed centre travel | m |
-| $\mathbf{p}_k=(x_k,y_k)^T$, $\theta_k$ | Planar position and yaw | m, rad |
-| $\Delta t$, $v$, $\omega$ | Elapsed time, forward speed and yaw rate | s, m/s, rad/s |
+```math
+\Delta s=\frac{\Delta s_R+\Delta s_L}{2},\qquad
+\Delta\theta=\frac{\Delta s_R-\Delta s_L}{b}
+```
 
-**Wheel motion.** For two consecutive valid measurements, convert each angular increment to a signed distance along the floor.
+The midpoint heading determines the direction of translation. Throughout this document, wrapping selects the principal angle.
 
-$$
-\Delta\phi_i = \phi_{i,k}-\phi_{i,k-1}, \qquad
-\Delta s_i = r\,\Delta\phi_i
-$$
+```math
+\theta_m=\theta_{k-1}+\frac{\Delta\theta}{2},\qquad
+\mathrm{wrap}(a)=\mathrm{atan2}(\sin a,\cos a)
+```
 
-**Centre motion.** The average wheel travel gives translation. The difference gives the heading change, positive for a counterclockwise turn.
-
-$$
-\Delta s = \frac{\Delta s_R+\Delta s_L}{2}, \qquad
-\Delta\theta = \frac{\Delta s_R-\Delta s_L}{b}
-$$
-
-**Midpoint integration.** Apply translation along the heading halfway through the turn. Normalize yaw using the principal angle.
-
-$$
-\theta_m = \theta_{k-1}+\frac{\Delta\theta}{2}, \qquad
-\operatorname{wrap}(\alpha)=\operatorname{atan2}(\sin\alpha,\cos\alpha)
-$$
-
-$$
+```math
 \begin{aligned}
 x_k &= x_{k-1}+\Delta s\cos\theta_m \\
 y_k &= y_{k-1}+\Delta s\sin\theta_m \\
-\theta_k &= \operatorname{wrap}(\theta_{k-1}+\Delta\theta)
+\theta_k &= \mathrm{wrap}(\theta_{k-1}+\Delta\theta)
 \end{aligned}
-$$
+```
 
-**Velocity.** For a positive simulation time increment, the interval averages are
+```math
+\Delta t=t_k-t_{k-1},\qquad v_k=\frac{\Delta s}{\Delta t},\qquad
+\omega_k=\frac{\Delta\theta}{\Delta t}
+```
 
-$$
-\Delta t = t_k-t_{k-1}, \qquad
-v_k = \frac{\Delta s}{\Delta t}, \qquad
-\omega_k = \frac{\Delta\theta}{\Delta t}.
-$$
+`/wheel/odom` preserves the joint timestamp and reports pose in `wheel_odom` with child `base_footprint`. The `/wheel/reset_odometry` Trigger clears pose and history. The first valid sample establishes a baseline. Duplicate stamps are ignored and a backward clock jump reinitializes the node. Its zero covariance fields remain placeholders. Calibration is exported separately.
 
-## ROS 2 implementation
+### LiDAR preprocessing and map points
 
-The [C++ model](../src/sensor_models/include/sensor_models/wheel_odometry.hpp) handles integration. The [ROS node](../src/sensor_models/src/wheel_odometry_node.cpp) resolves joints by name, checks measurements, computes velocities and preserves the joint timestamp in its output.
+[Scan conversion](../src/sensor_models/include/sensor_models/lidar_observation.hpp) rejects non-finite ranges and those outside the inclusive scan limits. Retaining each original beam index $i$ preserves its bearing even when earlier returns are discarded. For range $r_i$ and angular step $\Delta\alpha$,
 
-| Interface | Type | Behavior |
+```math
+\alpha_i=\alpha_{\min}+i\,\Delta\alpha,\qquad
+\mathbf{p}_i=\begin{bmatrix}r_i\cos\alpha_i \\ r_i\sin\alpha_i\end{bmatrix}
+```
+
+The [observation node](../src/sensor_models/src/lidar_observation_node.cpp) transforms scan points into `base_footprint` using the sensor mounting TF. It receives `/map` with a `/map_server/map` service fallback. The launcher selects the [world-aligned 1 cm map](../src/my_cool_project/maps/my_map_1cm_world.yaml). [Map extraction](../src/sensor_models/include/sensor_models/occupancy_map.hpp) transforms cell centres by the map origin and yaw. Evaluation defaults to occupied cells with value at least 65 and a four-connected neighbour equal to zero.
+
+### Scan-to-map ICP
+
+The robot must be stationary for ten consecutive wheel samples before reset. The [coordinator](../analysis/run_lidar_experiment.py) resets the wheels **before** launching ICP. The node records its first wheel pose on `/lidar/wheel_origin`. It combines the [configured map start](../src/my_cool_project/my_cool_project/initial_pose_publisher.py) near (−2.0, −0.5, 0) with relative wheel motion. Each scan uses the latest wheel pose within 0.1 s.
+
+```math
+T_{\mathrm{guess}}=T_{\mathrm{start}}\,T_{\mathrm{wheel},0}^{-1}\,T_{\mathrm{wheel},k}
+```
+
+1. **Correspondence.** Transform each scan point by the current estimate and find its nearest map point by squared Euclidean distance. Discard pairs farther than 0.30 m. At least three matches are required.
+2. **Rigid correction.** For transformed source points $p_i$ and targets $q_i$, subtract the matched centroids and factor the cross-covariance by singular value decomposition. The determinant term prevents reflections.
+
+```math
+H=\sum_i(p_i-\bar p)(q_i-\bar q)^T=U\Sigma V^T
+```
+
+```math
+D=\begin{bmatrix}1&0\\0&\det(VU^T)\end{bmatrix},\qquad
+A=VDU^T,\qquad t=\bar q-A\bar p
+```
+
+3. **Iteration.** Left-compose the rotation $A$ and translation $t$ with the current pose, then recompute matches. The [solver](../src/sensor_models/include/sensor_models/icp_2d.hpp) rejects a non-finite or near-zero cross-covariance. Evaluation allows 30 iterations. Translation and absolute rotation corrections must both fall below 0.001 m and 0.001 rad respectively. The final fit must retain at least three matches.
+
+Only converged poses are published on `/lidar/icp_pose` in `map` with the original scan timestamp. The fit RMSE describes point correspondence distances. Absolute localization error is measured separately against Gazebo.
+
+## Evaluation and synchronization
+
+See [launch commands](../README.md#launch-modes) and [LiDAR settings](../analysis/lidar-evaluation.md). Both mission evaluators use the same [four goals](../src/my_cool_project/my_cool_project/run_demo.py) and [controller](../src/my_cool_project/my_cool_project/demo_controller.py). The launcher waits for sensor data, AMCL and the map-to-odom transform before starting navigation. Failed or incomplete runs do not publish a new standard evaluation. Complete outputs are staged and exchanged atomically on Linux.
+
+| Evaluation | Time base and frames | Output under `analysis/results/` |
 |---|---|---|
-| `/joint_states` | `sensor_msgs/msg/JointState` | Reads `wheel_left_joint` and `wheel_right_joint` |
-| `/wheel/odom` | `nav_msgs/msg/Odometry` | Pose in `wheel_odom`, child frame `base_footprint` |
-| `/wheel/reset_odometry` | `std_srvs/srv/Trigger` | Clears pose, previous wheel angles and timing state |
+| [Wheel only](../analysis/evaluate_wheel_odometry.py) | Exact intersection of integer nanosecond stamps. Each trajectory is expressed relative to its own first matched pose. Coverage is matches divided by wheel samples. | `latest/` |
+| [LiDAR and wheel](../analysis/evaluate_lidar.py) | Use ICP timestamps. Transform wheel poses with the same origin and map start as ICP. Treat Gazebo world → map as identity for this map. Retain absolute ICP bias. | `lidar/latest/` |
 
-The first valid sample after startup or reset establishes a baseline without producing displacement. The node ignores duplicate timestamps and reinitializes if simulation time moves backwards. The evaluator rejects non-increasing timestamps within a recording. The wheel covariance fields retain uncalibrated zero placeholders.
+For LiDAR evaluation, interpolate position linearly between surrounding samples and yaw along the shortest arc. With interpolation fraction $f$, the heading is
 
-## Automated evaluation framework
+```math
+\theta(t)=\mathrm{wrap}\bigl(\theta_a+f\,\mathrm{wrap}(\theta_b-\theta_a)\bigr),\qquad
+f=\frac{t-t_a}{t_b-t_a}
+```
 
-After the [workspace build](../README.md#quick-start), run the following in `proi_dev` from `/workspace/data` with display forwarding enabled.
+Exact samples need no interpolation. Missing brackets and gaps over 0.1 s exclude rows. Invalid measurements, duplicate timestamps or time reversals invalidate the recording. Synchronization coverage counts usable ICP poses. Scan publication coverage counts recorded scans with a matching pose and includes startup losses.
+
+For either estimator, compare position and wrapped heading with the reference at the same time. Wheel-only alignment uses the inverse initial rigid pose for each stream. Distances sum consecutive matched positions.
+
+```math
+e_{p,k}=\lVert p_k-p_{\mathrm{ref},k}\rVert_2,\qquad
+e_{\theta,k}=\mathrm{wrap}(\theta_k-\theta_{\mathrm{ref},k})
+```
+
+```math
+\mathrm{RMSE}(e)=\sqrt{\frac{1}{N}\sum_{k=1}^{N}e_k^2},\qquad
+L=\sum_{k=2}^{N}\lVert p_k-p_{k-1}\rVert_2
+```
+
+Maximum and final errors use the largest and last position errors. Wheel-only evaluation also reports RMSE of the forward and angular velocity differences.
+
+## Calibration and model export
+
+Run the [Docker calibration examples](../README.md#calibration-runs) with one new `run_*` directory per trial. Each contains `experiment_window.csv` and `lidar/latest/`. The window selects the samples used for calibration. Raw files may also include startup data. Generated recordings stay outside Git.
+
+| Mode | Protocol | Purpose |
+|---|---|---|
+| `stationary` | Five 30 s windows. Standalone map server, no AMCL or navigation. Wait for fresh matched samples, then allow 2 s of simulation warm-up. | Estimate variation at rest and check for unintended motion. Maximum reference displacement was below 1.86 µm in every window. |
+| `mission_validation` | Three repetitions of the original four goals. Windows lasted 69.649, 68.835 and 69.848 s from the pre-start callback to the final matched sample. | Pool operational motion and pose residuals for the exported model. |
+
+Use the same host shell and `batch` variable as in the README. Each command writes `uncertainty_summary.txt` in the supplied directory. The second also writes a **candidate** YAML under the batch, leaving the tracked configuration untouched. Model export requires mission-validation windows only.
 
 ```bash
-./start.launch.sh --evaluate-wheel
+docker exec proi_dev python3 analysis/summarize_uncertainty.py "$batch/stationary"
+docker exec proi_dev python3 analysis/summarize_uncertainty.py "$batch/mission_validation" \
+  --model-output "$batch/sensor_uncertainty.yaml"
 ```
 
-```mermaid
-flowchart TD
-    S[Start Gazebo and initialize Nav2 and AMCL] --> W[Start wheel node with simulation time]
-    W --> V[Verify joint, reference and wheel messages]
-    V --> B[Reset wheel odometry and begin recording]
-    B --> M[Wait for two exact matches and Nav2 readiness]
-    M --> G[Run original four navigation goals]
-    G --> F[Confirm final matched sample]
-    F --> T[Stage CSV files and plots]
-    T --> P[Publish complete results to latest]
-    P --> X[Stop session processes]
-    G -.->|Mission failure| X
-    T -.->|Export failure| X
+### Wheel motion residuals and process covariance
+
+The [summarizer](../analysis/summarize_uncertainty.py) resamples the two raw odometry streams on a 0.2 s grid inside each window. It unwraps yaw before interpolation and rejects extrapolation or interpolation across gaps greater than 100 ms. Each stream expresses translation in its own robot frame at the **start** of the interval. Let $B(a)$ denote a planar rotation by angle $a$.
+
+```math
+u_k=\begin{bmatrix}
+B(-\theta_k)(p_{k+1}-p_k)\\
+\mathrm{wrap}(\theta_{k+1}-\theta_k)
+\end{bmatrix},\qquad
+e^Q_k=u^{\mathrm{wheel}}_k-u^{\mathrm{ref}}_k
 ```
 
-The [launcher](../start.launch.sh) checks incoming messages and lifecycle states. The [coordinator](../analysis/run_wheel_experiment.py) reuses the [original waypoints](../src/my_cool_project/my_cool_project/run_demo.py) and [navigation controller](../src/my_cool_project/my_cool_project/demo_controller.py) without starting KF, EKF, PF or RViz2. It allows 30 seconds for synchronized data and Nav2, five seconds without a match during navigation and 300 seconds per waypoint.
+The yaw component of the residual is wrapped again. The sample covariance $Q$ describes **local motion error per 0.2 s**. It is distinct from accumulated trajectory error and from the wheel node’s message covariance.
 
-The [evaluator](../analysis/evaluate_wheel_odometry.py) writes four CSV files and three plots to a temporary directory. It checks all seven files are present and nonempty before publishing `analysis/results/latest/`. Subsequent runs use Linux `renameat2` to exchange directories atomically. A failed mission, synchronization error or failed export leaves the previous successful run in place. The launcher prints the summary and stops its process groups. Separate logs are available under `log/m0-startup.*`.
+### LiDAR residuals and measurement covariance
 
-## Experimental validation
+Each accepted ICP observation is compared with the synchronized map-frame reference inside the window. The sample covariance $R$ describes **absolute pose error per observation**.
 
-**Synchronization.** Join strictly increasing header timestamps as integer nanoseconds. Each wheel sample can match at most one reference sample. No interpolation is used.
-
-$$
-T = T_{\mathrm{wheel}}\cap T_{\mathrm{ref}}, \qquad
-N = \lvert T\rvert, \qquad
-C_{\mathrm{wheel}} = 100\,\frac{N}{\lvert T_{\mathrm{wheel}}\rvert}\%
-$$
-
-**Frame alignment.** For each stream independently, subtract its first matched position and rotate by the negative initial yaw. This compares relative motion even when the robot spawns away from the world origin.
-
-$$
-\tilde{\mathbf p}_k =
-\begin{bmatrix}
-\cos\theta_0 & \sin\theta_0 \\
--\sin\theta_0 & \cos\theta_0
+```math
+e^R_k=\begin{bmatrix}
+x^{\mathrm{ICP}}_k-x^{\mathrm{ref}}_k\\
+y^{\mathrm{ICP}}_k-y^{\mathrm{ref}}_k\\
+\mathrm{wrap}(\theta^{\mathrm{ICP}}_k-\theta^{\mathrm{ref}}_k)
 \end{bmatrix}
-(\mathbf p_k-\mathbf p_0), \qquad
-\tilde{\theta}_k=\operatorname{wrap}(\theta_k-\theta_0)
-$$
+```
 
-**Errors and summary statistics.** Indices run from $0$ to $N-1$. Subscripts $w$ and $g$ denote wheel and reference measurements.
+### Statistics
 
-$$
-e_{p,k} = \lVert\tilde{\mathbf p}_{w,k}-\tilde{\mathbf p}_{g,k}\rVert_2,
-\qquad e_{\theta,k} = \operatorname{wrap}(\tilde{\theta}_{w,k}-\tilde{\theta}_{g,k})
-$$
+For either residual sequence, the bias is the sample mean. The covariance measures spread around that mean. Standard deviations are the square roots of the diagonal entries. Correlation removes units and shows how components vary together when both standard deviations are positive.
 
-$$
-\operatorname{RMSE}(e)=\sqrt{\frac{1}{N}\sum_{k=0}^{N-1}e_k^2},
-\qquad L=\sum_{k=1}^{N-1}\lVert\tilde{\mathbf p}_k-\tilde{\mathbf p}_{k-1}\rVert_2
-$$
+```math
+\mu=\frac{1}{N}\sum_{k=1}^{N}e_k,\qquad
+C=\frac{1}{N-1}\sum_{k=1}^{N}(e_k-\mu)(e_k-\mu)^T
+```
 
-$$
-e_{\max}=\max_k e_{p,k}, \qquad d_{\mathrm{final}}=e_{p,N-1}
-$$
+```math
+\sigma_i=\sqrt{C_{ii}},\qquad
+\rho_{ij}=\frac{C_{ij}}{\sigma_i\sigma_j},\qquad
+M=\frac{1}{N}\sum_{k=1}^{N}e_ke_k^T
+```
 
-| Quantity | Interpretation | Unit |
-|---|---|---|
-| $N$, $C_{\mathrm{wheel}}$ | Matched pairs and fraction of wheel samples matched | count, % |
-| $e_p$, $e_\theta$ | Position separation and signed heading difference | m, rad |
-| $L$, $d_{\mathrm{final}}$ | Path length per stream and endpoint separation | m |
-| $v_w-v_g$, $\omega_w-\omega_g$ | Velocity errors used for the two velocity RMSE values | m/s, rad/s |
+The YAML also records the uncentered second moment $M$, which includes bias. The exported covariance uses the centred estimator. No bias correction is applied. The summary reports correlations separately.
+
+## Operational uncertainty
+
+These are the pooled residuals for the recorded windows. Wheel RMSE describes **one local step** and LiDAR RMSE describes **one map pose**. Comparing these numbers directly would mix two different quantities.
+
+| Dataset | Wheel intervals | Wheel planar RMSE (mm) | ICP poses | ICP planar RMSE (mm) |
+|---|---:|---:|---:|---:|
+| Stationary, 5 runs | 750 | 0.0000374 | 752 | 1.788563 |
+| Four waypoints, 3 runs | 1,041 | 0.157541 | 1,044 | 5.976032 |
+
+The [checked-in YAML](../config/sensor_uncertainty.yaml) uses the **three mission runs only**. Its status is `preliminary_operational_calibration`. The tables below round the stored values. Rows and columns follow x, y, yaw. Wheel x/y are forward/lateral components. LiDAR x/y are map axes.
+
+| Residual statistic | x (m) | y (m) | yaw (rad) |
+|---|---:|---:|---:|
+| Wheel bias | -1.325346e-5 | 1.833749e-6 | -6.248800e-6 |
+| Wheel standard deviation | 1.525047e-4 | 3.749813e-5 | 1.486728e-3 |
+| LiDAR bias | 2.075397e-3 | 3.510501e-5 | -1.226451e-3 |
+| LiDAR standard deviation | 4.074582e-3 | 3.851279e-3 | 3.889078e-3 |
+
+**Covariance matrices.** Position entries use m², position–yaw entries use m·rad and yaw variance uses rad².
+
+| Matrix and row | x | y | yaw |
+|---|---:|---:|---:|
+| Q · x | 2.325767e-8 | 1.002798e-9 | -2.220290e-8 |
+| Q · y | 1.002798e-9 | 1.406110e-9 | 2.933680e-8 |
+| Q · yaw | -2.220290e-8 | 2.933680e-8 | 2.210361e-6 |
+| R · x | 1.660222e-5 | 3.086574e-6 | 5.824330e-6 |
+| R · y | 3.086574e-6 | 1.483235e-5 | -4.301556e-6 |
+| R · yaw | 5.824330e-6 | -4.301556e-6 | 1.512493e-5 |
+
+| Derived correlation | x–y | x–yaw | y–yaw |
+|---|---:|---:|---:|
+| Wheel | 0.17536 | -0.09793 | 0.52623 |
+| LiDAR | 0.19669 | 0.36755 | -0.28719 |
+
+The strongest of these correlations is between lateral wheel error and yaw error. Keeping the off-diagonal entries preserves that relationship. The summary also groups intervals by observed wheel speed and turn rate. The YAML pools samples across the route, so longer periods contribute more residuals.
 
 ## Mathematical and integration tests
 
@@ -315,7 +369,9 @@ The [figure generator](scripts/mathematical_tests.py) compiles a temporary C++ p
 
 ## Results
 
-**Stationary run.** Over 14.008 s, 413 measurements matched with 100% wheel timestamp coverage. Position RMSE was `2.090439486e-08 m` and final drift was `2.641489569e-08 m`.
+### Wheel-only evaluation
+
+**Earlier stationary check.** Over 14.008 s, 413 measurements matched with 100% wheel timestamp coverage. Position RMSE was `2.090439486e-08 m` and final drift was `2.641489569e-08 m`.
 
 **Four-waypoint runs.** Each mission used the same goals. Nav2 can follow different trajectories and take different amounts of time, changing the error profile. These runs illustrate repeatability limits and do not constitute a statistically controlled comparison.
 
@@ -331,7 +387,7 @@ The [figure generator](scripts/mathematical_tests.py) compiles a temporary C++ p
 | Final drift (cm) | 3.036 | 4.710 | 3.559 |
 | Wheel timestamp coverage | 100% | 100% | 100% |
 
-### Representative plots — Automated 2
+#### Representative plots — Automated 2
 
 All three plots come from the same 76.092 s recording. Every one of the 2,239 wheel samples matched a reference timestamp. The reference stream contained 2,314 samples.
 
@@ -341,12 +397,24 @@ All three plots come from the same 76.092 s recording. Every one of the 2,239 wh
 
 ![Automated 2 wrapped heading error in degrees over time](assets/m1/heading_error.png)
 
-## Known limitations
+### LiDAR and wheel comparison on the 1 cm map
 
-- Gazebo provides continuous wheel angles under relatively ideal conditions. No explicit encoder quantization or additional noise model is applied.
-- The observed errors describe these trajectories. They cannot establish a calibrated covariance or predict drift over a longer operating day.
-- Exact matching depends on shared timestamps. Full wheel coverage can coexist with unmatched reference samples.
-- Each successful evaluation replaces `latest`. Atomic replacement requires filesystem support for directory exchange.
+In the [saved evaluation](assets/m1/lidar/world_1cm/metrics.csv), all 353 ICP poses synchronized over 70.4 s at 5 Hz. Of 358 recorded scans, 353 had a matching pose (98.60%). This individual trajectory comparison is separate from the pooled calibration.
+
+| Estimate | Position RMSE (mm) | Heading RMSE (°) | Final position error (mm) |
+|---|---:|---:|---:|
+| Wheel | 21.602 | 0.478 | 26.901 |
+| ICP | 6.325 | 0.239 | 7.015 |
+
+[Trajectory](assets/m1/lidar/world_1cm/trajectory.png) · [Position errors](assets/m1/lidar/world_1cm/position_error.png) · [Heading errors](assets/m1/lidar/world_1cm/heading_error.png)
+
+## Limitations and implications for M2
+
+- These measurements describe the simulated Burger, the selected map and three operational runs. Continuous joint angles omit encoder quantization. No additional artificial noise was injected into the wheel model.
+- Wheel prediction initializes ICP, so process and observation errors may be correlated. The YAML contains separate within-sensor covariances. It does not estimate cross-sensor covariance or temporal independence.
+- ICP statistics cover successful, synchronized poses. Failed alignments and map registration errors can affect performance. Validate residuals and outlier handling on held-out data before assuming a fixed observation model.
+- M2 must account for the local motion frame and 0.2 s interval when propagating uncertainty. The map-frame observation has a measurable bias. Decide how to handle that bias before using the exported matrices.
+- **Verification boundary.** Automated interruption checks passed during development. A manual Ctrl+C check of the full launcher and a fresh end-to-end rerun of every mode remain unverified in this audit. No M2 filter has consumed the calibration yet.
 
 ## Lessons learned
 
@@ -366,10 +434,3 @@ I also realized how ideal the simulation is. Several sources of uncertainty are 
 That changed how I approached the project. Alongside accuracy under ideal conditions, I want to see how robust each algorithm remains as sensor uncertainty and operating conditions change.
 
 Repeating the same four goals also gave me different results. That helped me see why recording and replaying identical sensor measurements with rosbag will matter when comparing KF, EKF and PF.
-
-## Remaining M1 work
-
-- Inspect the LiDAR configuration and model its observations.
-- Investigate landmark-based observations and scan matching.
-- Characterize sensor uncertainty and estimate covariance. Controlled straight-line, in-place rotation and circular motion experiments are deliberately deferred to M1.5.
-- Finalize the sensor interfaces for M2 and complete the deferred manual interruption check.
