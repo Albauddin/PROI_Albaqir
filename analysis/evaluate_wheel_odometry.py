@@ -25,9 +25,9 @@ FILES = ("ground_truth_raw.csv", "wheel_odom_raw.csv", "measurements.csv",
          "metrics.csv", "trajectory.png", "position_error.png", "heading_error.png")
 
 
-def publish_results(stage, latest):
+def publish_results(stage, latest, files=FILES):
     """Atomically exchange complete directories on the Linux workspace."""
-    for name in FILES:
+    for name in files:
         path = stage / name
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or empty output: {name}")

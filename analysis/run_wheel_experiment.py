@@ -57,20 +57,24 @@ def reset_wheel(pid):
         node.destroy_node()
 
 
-def run_mission(node, controller, pid):
+def run_mission(node, controller, pid, monitor=None):
+    """Drive the shared route only while the recorder supplies fresh matches."""
+    def healthy():
+        return monitor is None or monitor()
+
     def ready():
-        return (node.matched >= 2 and monotonic() - node.last_match < 1
+        return (healthy() and node.matched >= 2 and monotonic() - node.last_match < 1
                 and controller.client.server_is_ready())
 
-    wait_for(node, ready, pid, "two fresh synchronized pairs and Nav2")
-    print("Synchronized odometry received. Starting four-waypoint mission.")
+    wait_for(node, ready, pid, "two fresh synchronized samples and Nav2")
+    print("Synchronized measurements received. Starting four-waypoint mission.")
     controller.start(POSES, selection=None)
     previous = -1
     try:
         while controller.busy:
             check_wheel(pid)
             now = monotonic()
-            if now - node.last_match > 5:
+            if not healthy() or now - node.last_match > 5:
                 raise TimeoutError("Synchronized odometry stopped")
             if controller.index != previous:
                 previous = controller.index
@@ -84,7 +88,7 @@ def run_mission(node, controller, pid):
             raise RuntimeError(f"Mission failed: {controller.message}")
         # Include the end of the run and reject a stream lost near the last goal.
         count = node.matched
-        wait_for(node, lambda: node.matched > count, pid, "final synchronized pair", 5)
+        wait_for(node, lambda: healthy() and node.matched > count, pid, "final synchronized pair", 5)
     finally:
         if controller.busy:
             controller.interrupt(stop=True)

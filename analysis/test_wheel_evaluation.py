@@ -115,16 +115,36 @@ def test_mission(recorder, result):
 
 
 def test_reset_service_and_baseline(recorder):
-    # Remap the test graph so no other robot is reset.
-    pub = recorder.create_publisher(JointState, "/test_wheel/joints", 10)
-    client = recorder.create_client(Trigger, "/test_wheel/reset")
-    binary = Path(get_package_prefix("sensor_models")) / "lib/sensor_models/wheel_odometry_node"
+    from time import sleep
+
+    pub = recorder.create_publisher(
+        JointState, "/test_wheel/joints", 10
+    )
+
+    client = recorder.create_client(
+        Trigger, "/test_wheel/reset"
+    )
+
+    binary = (
+        Path(get_package_prefix("sensor_models"))
+        / "lib/sensor_models/wheel_odometry_node"
+    )
+
     received = []
-    recorder.create_subscription(Odometry, "/test_wheel/output", received.append, 10)
-    proc = subprocess.Popen([str(binary), "--ros-args",
-                             "-r", "joint_states:=/test_wheel/joints",
-                             "-r", "wheel/odom:=/test_wheel/output",
-                             "-r", "/wheel/reset_odometry:=/test_wheel/reset"])
+
+    output_sub = recorder.create_subscription(
+        Odometry,
+        "/test_wheel/output",
+        received.append,
+        10
+    )
+
+    proc = subprocess.Popen([
+        str(binary), "--ros-args",
+        "-r", "joint_states:=/test_wheel/joints",
+        "-r", "wheel/odom:=/test_wheel/output",
+        "-r", "/wheel/reset_odometry:=/test_wheel/reset"
+    ])
 
     def publish(t, angle):
         msg = JointState()
@@ -136,26 +156,57 @@ def test_reset_service_and_baseline(recorder):
     def until(check):
         wait_for(recorder, check, proc.pid, "test wheel data", 8)
 
+    def publish_baseline(t, angle):
+        # Repeated identical timestamps do not create extra motion.
+        for _ in range(5):
+            publish(t, angle)
+            sleep(0.05)
+            rclpy.spin_once(recorder, timeout_sec=0.01)
+
+    def publish_and_wait(t, angle, expected_count):
+        def ready():
+            if len(received) >= expected_count:
+                return True
+
+            publish(t, angle)
+            return False
+
+        until(ready)
+        assert len(received) == expected_count
+
     try:
-        until(lambda: client.service_is_ready() and pub.get_subscription_count()
-              and recorder.count_publishers("/test_wheel/output"))
-        publish(1, 0.0)
-        publish(2, 1.0)
-        until(lambda: len(received) == 1)
+        # Wait for the actual matched communication endpoints.
+        until(lambda: client.service_is_ready()
+              and pub.get_subscription_count() > 0
+              and recorder.count_publishers("/test_wheel/output") > 0)
+
+        publish_baseline(1, 0.0)
+        publish_and_wait(2, 1.0, 1)
+
         assert received[0].pose.pose.position.x == pytest.approx(0.033)
+
         future = client.call_async(Trigger.Request())
         until(future.done)
         assert future.result().success
-        publish(3, float("nan"))
-        publish(4, 100.0)
-        publish(5, 100.0)
-        publish(6, 101.0)
-        publish(1, 50.0)
-        publish(2, 50.0)
-        until(lambda: len(received) >= 4)
+
+        publish_baseline(3, float("nan"))
+        assert len(received) == 1
+
+        publish_baseline(4, 100.0)
+        publish_and_wait(5, 100.0, 2)
+        publish_and_wait(6, 101.0, 3)
+
+        publish_baseline(1, 50.0)
+        publish_and_wait(2, 50.0, 4)
+
         assert [m.header.stamp.sec for m in received] == [2, 5, 6, 2]
-        assert [m.pose.pose.position.x for m in received] == pytest.approx([0.033, 0, 0.033, 0])
+
+        assert [m.pose.pose.position.x for m in received] == pytest.approx(
+            [0.033, 0, 0.033, 0]
+        )
+
         assert received[1].twist.twist.linear.x == 0
+
     finally:
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=5)

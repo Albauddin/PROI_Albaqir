@@ -3,11 +3,13 @@
 set -e
 
 EVALUATE=false
+LIDAR=false
 case "${1:-}" in
     "") GUI=false ;;
     --gui) GUI=true ;;
     --evaluate-wheel) GUI=false; EVALUATE=true ;;
-    *) echo "Usage: $0 [--gui|--evaluate-wheel]" >&2; exit 2 ;;
+    --evaluate-lidar) GUI=false; EVALUATE=true; LIDAR=true ;;
+    *) echo "Usage: $0 [--gui|--evaluate-wheel|--evaluate-lidar]" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")"
@@ -18,7 +20,11 @@ source install/setup.bash
 export TURTLEBOT3_MODEL="${TURTLEBOT3_MODEL:-burger}"
 
 ROOT="$(pwd)"
-MAP="$ROOT/src/my_cool_project/maps/my_map.yaml"
+if "$LIDAR"; then
+    MAP="${PROI_LIDAR_MAP:-$ROOT/src/my_cool_project/maps/my_map_1cm_world.yaml}"
+else
+    MAP="$ROOT/src/my_cool_project/maps/my_map.yaml"
+fi
 RVIZ_CONFIG="$ROOT/config/tb3_navigation2.rviz"
 TB3_PARAMS="$(ros2 pkg prefix --share turtlebot3_navigation2)/param/humble/${TURTLEBOT3_MODEL}.yaml"
 
@@ -78,6 +84,11 @@ lifecycle_active() {
         grep -Fxq 'active [3]'
 }
 
+if "$LIDAR" && pgrep -x gzserver >/dev/null; then
+    echo "Gazebo is already running. Stop the existing simulation before evaluation." >&2
+    exit 1
+fi
+
 # 1. Simulation
 start_process gazebo \
     ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py
@@ -125,7 +136,11 @@ if "$EVALUATE"; then
 
     # The coordinator owns both recording and navigation. Only a complete
     # mission can request export. Normal completion waits for plotting too.
-    start_process evaluation python3 -u analysis/run_wheel_experiment.py "$wheel_pid"
+    if "$LIDAR"; then
+        start_process evaluation python3 -u analysis/run_lidar_experiment.py "$wheel_pid" "$LOG_DIR"
+    else
+        start_process evaluation python3 -u analysis/run_wheel_experiment.py "$wheel_pid"
+    fi
     evaluation_pid=$!
     if wait "$evaluation_pid"; then
         sed -n '/=== Synchronization ===/,$p' "$LOG_DIR/evaluation.log"
